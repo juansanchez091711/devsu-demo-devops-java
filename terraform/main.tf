@@ -14,11 +14,13 @@ terraform {
     region         = "us-east-1"
     encrypt        = true
     dynamodb_table = "terraform-lock"
+    profile        = "demo"
   }
 }
 
 provider "aws" {
-  region = var.aws_region
+  region  = var.aws_region
+  profile = "demo"
 
   default_tags {
     tags = {
