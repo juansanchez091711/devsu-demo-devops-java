@@ -1,0 +1,209 @@
+name: CI/CD - Demo DevOps Java
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+
+permissions:
+    id-token: write
+    contents: read
+
+env:
+    AWS_REGION: ${{ secrets.AWS_REGION }}
+    EKS_CLUSTER: ${{ secrets.AWS_EKS_CLUSTER }}
+    AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    ECR_REPO: "${{ secrets.app_name_ }}-ecr"
+
+jobs:
+    # ─────────────────────────────────────────────────────────
+    # JOB 1: CI — Build · Test · Coverage · Static Analysis
+    # ─────────────────────────────────────────────────────────
+    ci:
+        name: Build, Test & Analyze
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repo
+              uses: actions/checkout@v4
+
+            - name: Set up Java 17
+              uses: actions/setup-java@v4
+              with:
+                  java-version: '17'
+                  distribution: temurin
+                  cache: maven
+
+            - name: Code Build
+              run: mvn clean compile -q
+
+            - name: Unit Tests
+              run: mvn test
+
+            - name: Code Coverage (JaCoCo)
+              run: mvn jacoco:report
+
+            - name: Upload coverage report
+              uses: actions/upload-artifact@v4
+              with:
+                  name: jacoco-report
+                  path: target/site/jacoco/
+
+            - name: Static Code Analysis (SpotBugs)
+              run: mvn spotbugs:check
+
+            - name: Upload SpotBugs report
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: spotbugs-report
+                  path: target/spotbugsXml.xml
+
+    # ─────────────────────────────────────────────────────────
+    # JOB 2: Docker — Build image · Push to ECR · Vuln scan
+    # Runs only on push to main (not on PRs)
+    # ─────────────────────────────────────────────────────────
+    docker:
+        name: Docker Build & Push
+        needs: ci
+        runs-on: ubuntu-latest
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        outputs:
+            image: ${{ steps.push.outputs.image }}
+
+        steps:
+            - name: Checkout repo
+              uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-region: ${{ env.AWS_REGION }}
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+            - name: Login to Amazon ECR
+              uses: aws-actions/amazon-ecr-login@v2
+
+            - name: Build and push image
+              id: push
+              env:
+                  IMAGE_TAG: ${{ github.sha }}
+                  ECR_REGISTRY: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+              run: |
+                  IMAGE=$ECR_REGISTRY/${{ env.ECR_REPO }}:$IMAGE_TAG
+                  docker build -t $IMAGE .
+                  docker push $IMAGE
+                  echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+            - name: Vulnerability scan (Trivy)
+              uses: aquasecurity/trivy-action@0.28.0
+              with:
+                  image-ref: ${{ steps.push.outputs.image }}
+                  format: table
+                  exit-code: '0'
+                  severity: CRITICAL,HIGH
+
+    # ─────────────────────────────────────────────────────────
+    # JOB 3: Deploy — EKS secret · K8s manifests
+    # ─────────────────────────────────────────────────────────
+    deploy:
+        name: Deploy to EKS
+        needs: docker
+        runs-on: ubuntu-latest
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+        steps:
+            - name: Checkout repo
+              uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-region: ${{ env.AWS_REGION }}
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+            - name: Update kubeconfig
+              run: |
+                  aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+
+            - name: Create or update K8s secret
+              run: |
+                  kubectl create secret generic app-java-secret \
+                      --namespace=ns-java \
+                      --from-literal=PORT="${{ secrets.APP_PORT }}" \
+                      --from-literal=NAME_DB="${{ secrets.APP_NAME_DB }}" \
+                      --from-literal=USERNAME_DB="${{ secrets.APP_USERNAME_DB }}" \
+                      --from-literal=PASSWORD_DB="${{ secrets.APP_PASSWORD_DB }}" \
+                      --save-config --dry-run=client -o yaml | kubectl apply -f -
+
+            - name: Set ENV_VARS for deployment
+              run: |
+                  ENV_VARS=$(cat <<'EOF'
+                      - name: PORT
+                        valueFrom:
+                          secretKeyRef:
+                            name: app-java-secret
+                            key: PORT
+                      - name: NAME_DB
+                        valueFrom:
+                          secretKeyRef:
+                            name: app-java-secret
+                            key: NAME_DB
+                      - name: USERNAME_DB
+                        valueFrom:
+                          secretKeyRef:
+                            name: app-java-secret
+                            key: USERNAME_DB
+                      - name: PASSWORD_DB
+                        valueFrom:
+                          secretKeyRef:
+                            name: app-java-secret
+                            key: PASSWORD_DB
+                  EOF
+                  )
+                  echo "ENV_VARS<<DELIMITER" >> $GITHUB_ENV
+                  echo "$ENV_VARS" >> $GITHUB_ENV
+                  echo "DELIMITER" >> $GITHUB_ENV
+
+            - name: Deploy to EKS
+              env:
+                  IMAGE: ${{ needs.docker.outputs.image }}
+              run: |
+                  sed -e "s|#{APPLICATION_NAME}#|app-java|g" \
+                      -e "s|#{NAMESPACE}#|ns-java|g" \
+                      -e "s|#{K8S_REPLICAS}#|2|g" \
+                      -e "s|#{SERVICE_ACCOUNT}#|default|g" \
+                      -e "s|#{VOLUMES}#||g" \
+                      -e "s|#{K8S_IMAGE_PULL_POLICY}#|Always|g" \
+                      -e "s|#{CONTAINER_IMAGE}#|$IMAGE|g" \
+                      -e "s|#{K8S_LIMITS_MEMORY}#|512Mi|g" \
+                      -e "s|#{K8S_REQUEST_CPU}#|100m|g" \
+                      -e "s|#{K8S_REQUEST_MEMORY}#|256Mi|g" \
+                      -e "s|#{CONTAINER_PORT}#|8000|g" \
+                      -e "s|#{CONTAINER_HEALTH_PATH}#|/api|g" \
+                      -e "s|#{K8S_HEALTH_INITIAL_DELAY_SECONDS}#|30|g" \
+                      -e "s|#{K8S_HEALTH_INITIAL_PERID_SECONDS}#|10|g" \
+                      -e "s|#{ENV}#|main|g" \
+                      -e "s|#{APP_NAME}#|app-java|g" \
+                      -e "s|#{PORT}#|8000|g" \
+                      -e "s|#{ENV_VARS}#|${{ env.ENV_VARS }}|g" \
+                      -e "s|#{VOLUME_MOUNTS}#||g" \
+                      .github/k8s/deployment.yaml | kubectl apply -f -
+
+                  sed -e "s|#{APPLICATION_NAME}#|app-java|g" \
+                      -e "s|#{NAMESPACE}#|ns-java|g" \
+                      -e "s|#{CONTAINER_PORT}#|5000|g" \
+                      .github/k8s/service.yaml | kubectl apply -f -
+
+                  sed -e "s|#{NAMESPACE}#|ns-java|g" \
+                      -e "s|#{CERT_SSL}#|${{ secrets.ACM_CERT_ARN }}|g" \
+                      -e "s|#{TLS_SECURITY_POLICY}#|ELBSecurityPolicy-TLS13-1-2-2021-06|g" \
+                      -e "s|#{DOMAIN}#|prueba.appjava.domain.com|g" \
+                      .github/k8s/ingress.yaml | kubectl apply -f -
+
+                  sed -e "s|#{APPLICATION_NAME}#|app-java|g" \
+                      -e "s|#{NAMESPACE}#|ns-java|g" \
+                      -e "s|#{K8S_HPA_MIN_REPLICAS}#|1|g" \
+                      -e "s|#{K8S_HPA_MAX_REPLICAS}#|3|g" \
+                      .github/k8s/hpa.yaml | kubectl apply -f -

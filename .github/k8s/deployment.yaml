@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: #{APPLICATION_NAME}#-deployment
+  namespace: #{NAMESPACE}#
+  labels:
+    app: #{APPLICATION_NAME}#
+spec:
+  selector:
+    matchLabels:
+      app: #{APPLICATION_NAME}#
+  replicas: #{K8S_REPLICAS}#
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: #{APPLICATION_NAME}#
+    spec:
+      serviceAccountName: #{SERVICE_ACCOUNT}#
+      volumes:
+      #{VOLUMES}#
+      containers:
+        - name: #{APPLICATION_NAME}#
+          imagePullPolicy: #{K8S_IMAGE_PULL_POLICY}#
+          image: #{CONTAINER_IMAGE}#
+          resources:
+            limits:
+              memory: #{K8S_LIMITS_MEMORY}#
+            requests:
+              cpu: #{K8S_REQUEST_CPU}#
+              memory: #{K8S_REQUEST_MEMORY}#
+          ports:
+            - containerPort: #{CONTAINER_PORT}#
+          livenessProbe:
+            httpGet:
+              path: #{CONTAINER_HEALTH_PATH}#
+              port: #{CONTAINER_PORT}#
+            initialDelaySeconds: #{K8S_HEALTH_INITIAL_DELAY_SECONDS}#
+            periodSeconds: #{K8S_HEALTH_INITIAL_PERID_SECONDS}#
+          readinessProbe:
+            httpGet:
+              path: #{CONTAINER_HEALTH_PATH}#
+              port: #{CONTAINER_PORT}#
+            initialDelaySeconds: #{K8S_HEALTH_INITIAL_DELAY_SECONDS}#
+            periodSeconds: #{K8S_HEALTH_INITIAL_PERID_SECONDS}#
+          securityContext:
+            capabilities:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+          env:
+            - name: ENV
+              value: "#{ENV}#"
+            - name: APP_NAME
+              value: "#{APP_NAME}#"
+            - name: MODE
+              value: "#{ENV}#"
+            - name: PORT
+              value: "#{PORT}#"
+          #{ENV_VARS}#
+          volumeMounts:
+#{VOLUME_MOUNTS}#
